@@ -1,0 +1,19 @@
+{
+  "name": "agentos-mcp-server",
+  "version": "1.0.0",
+  "description": "AgentOS MCP Server — Remote Tool Server fuer Claude Code",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^5.0.1",
+    "helmet": "^8.0.0",
+    "uuid": "^9.0.1",
+    "ws": "^8.18.0"
+  }
+}
