@@ -9,11 +9,17 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { randomUUID } from 'crypto';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 import dotenv from 'dotenv';
 
 dotenv.config();
+
+// Phase 1 modules
+import { callClaude, getBusinessContext } from './claude.js';
+import { runAgent, runTaskTemplate } from './agent-runner.js';
+import { initScheduler, getSchedules, getScheduleLog, updateSchedule, addSchedule, deleteSchedule, runScheduleNow } from './scheduler.js';
+import { processWebhook, getResponseQueue, approveResponse, getWebhookRoutes, updateWebhookRoutes, initWebhookRoutes } from './webhook-processor.js';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -144,7 +150,6 @@ async function executeTool(name, args) {
     }
 
     case 'data_list': {
-      const { readdirSync } = await import('fs');
       const files = readdirSync(DATA_DIR).filter(f => f.endsWith('.json'));
       return {
         files: files.map(f => {
@@ -339,13 +344,217 @@ app.get('/sync/:filename', authMiddleware, (req, res) => {
 });
 
 // ============================================================
+// Phase 1 API — Autonomous Agent Execution
+// ============================================================
+
+// Claude invoke (server-side)
+app.post('/api/claude/invoke', authMiddleware, async (req, res) => {
+  const { model, system, messages, maxTokens, injectBusinessContext } = req.body;
+  try {
+    const result = await callClaude({
+      model, system, messages, maxTokens,
+      injectBusinessContext: injectBusinessContext !== false,
+      source: 'api',
+    });
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Agent runner
+app.post('/api/agent/run', authMiddleware, async (req, res) => {
+  const { agentId, taskId, prompt, options } = req.body;
+  if (!agentId) return res.status(400).json({ error: 'agentId required' });
+  try {
+    const result = await runAgent(agentId, taskId, prompt, options);
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Schedules CRUD
+app.get('/api/schedules', authMiddleware, (req, res) => {
+  res.json({ schedules: getSchedules(), log: getScheduleLog().slice(-50) });
+});
+
+app.post('/api/schedules', authMiddleware, (req, res) => {
+  res.json(addSchedule(req.body));
+});
+
+app.put('/api/schedules/:id', authMiddleware, (req, res) => {
+  res.json(updateSchedule(req.params.id, req.body));
+});
+
+app.delete('/api/schedules/:id', authMiddleware, (req, res) => {
+  res.json(deleteSchedule(req.params.id));
+});
+
+app.post('/api/schedules/:id/run', authMiddleware, async (req, res) => {
+  try {
+    const result = await runScheduleNow(req.params.id);
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Webhook routes config
+app.get('/api/webhooks/routes', authMiddleware, (req, res) => {
+  res.json(getWebhookRoutes());
+});
+
+app.put('/api/webhooks/routes', authMiddleware, (req, res) => {
+  res.json(updateWebhookRoutes(req.body));
+});
+
+// Response queue (agent responses pending review)
+app.get('/api/responses', authMiddleware, (req, res) => {
+  res.json(getResponseQueue());
+});
+
+app.post('/api/responses/:id/approve', authMiddleware, (req, res) => {
+  res.json(approveResponse(req.params.id));
+});
+
+// Sync meta (timestamps for all data files)
+app.get('/sync/meta', authMiddleware, (req, res) => {
+  try {
+    const files = readdirSync(DATA_DIR).filter(f => f.endsWith('.json'));
+    const meta = {};
+    for (const f of files) {
+      const stat = statSync(join(DATA_DIR, f));
+      meta[f.replace('.json', '')] = {
+        size: stat.size,
+        modified: stat.mtime.toISOString(),
+      };
+    }
+    res.json(meta);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ============================================================
+// Phase 2 API — REST endpoints for Web Dashboard
+// ============================================================
+
+// Generic data CRUD (covers agents, tasks, crm, etc.)
+const DATA_ENDPOINTS = [
+  'agents', 'tasks', 'crm', 'audit', 'notifications',
+  'whatsapp-messages', 'whatsapp-config', 'tool-connections',
+];
+
+for (const name of DATA_ENDPOINTS) {
+  app.get(`/api/${name}`, authMiddleware, (req, res) => {
+    const fp = join(DATA_DIR, `${name}.json`);
+    if (!existsSync(fp)) return res.json([]);
+    try { res.json(JSON.parse(readFileSync(fp, 'utf-8'))); }
+    catch { res.json([]); }
+  });
+
+  app.put(`/api/${name}`, authMiddleware, (req, res) => {
+    const fp = join(DATA_DIR, `${name}.json`);
+    writeFileSync(fp, JSON.stringify(req.body, null, 2), 'utf-8');
+    res.json({ success: true, filename: name });
+  });
+}
+
+// Finance endpoints (multiple files)
+for (const sub of ['invoices', 'quotes', 'expenses', 'finance-settings', 'api-usage']) {
+  app.get(`/api/finance/${sub}`, authMiddleware, (req, res) => {
+    const fp = join(DATA_DIR, `${sub}.json`);
+    if (!existsSync(fp)) return res.json(sub === 'finance-settings' ? {} : []);
+    try { res.json(JSON.parse(readFileSync(fp, 'utf-8'))); }
+    catch { res.json([]); }
+  });
+
+  app.put(`/api/finance/${sub}`, authMiddleware, (req, res) => {
+    const fp = join(DATA_DIR, `${sub}.json`);
+    writeFileSync(fp, JSON.stringify(req.body, null, 2), 'utf-8');
+    res.json({ success: true, filename: sub });
+  });
+}
+
+// Agent memory & instincts
+app.get('/api/memory/:agentId', authMiddleware, (req, res) => {
+  const fp = join(DATA_DIR, `agent-memory-${req.params.agentId}.json`);
+  if (!existsSync(fp)) return res.json([]);
+  try { res.json(JSON.parse(readFileSync(fp, 'utf-8'))); }
+  catch { res.json([]); }
+});
+
+app.get('/api/instincts/:agentId', authMiddleware, (req, res) => {
+  const fp = join(DATA_DIR, `agent-instincts-${req.params.agentId}.json`);
+  if (!existsSync(fp)) return res.json([]);
+  try { res.json(JSON.parse(readFileSync(fp, 'utf-8'))); }
+  catch { res.json([]); }
+});
+
+// Knowledge base
+app.get('/api/knowledge', authMiddleware, (req, res) => {
+  const fp = join(DATA_DIR, 'company-knowledge.json');
+  if (!existsSync(fp)) return res.json({});
+  try { res.json(JSON.parse(readFileSync(fp, 'utf-8'))); }
+  catch { res.json({}); }
+});
+
+app.put('/api/knowledge', authMiddleware, (req, res) => {
+  writeFileSync(join(DATA_DIR, 'company-knowledge.json'), JSON.stringify(req.body, null, 2), 'utf-8');
+  res.json({ success: true });
+});
+
+// Prompt versions & interactions
+app.get('/api/prompt/versions', authMiddleware, (req, res) => {
+  const fp = join(DATA_DIR, 'prompt-versions.json');
+  if (!existsSync(fp)) return res.json({});
+  try { res.json(JSON.parse(readFileSync(fp, 'utf-8'))); }
+  catch { res.json({}); }
+});
+
+app.get('/api/prompt/interactions', authMiddleware, (req, res) => {
+  const fp = join(DATA_DIR, 'prompt-interactions.json');
+  if (!existsSync(fp)) return res.json([]);
+  try { res.json(JSON.parse(readFileSync(fp, 'utf-8'))); }
+  catch { res.json([]); }
+});
+
+// SSE Events endpoint (for real-time updates in web dashboard)
+app.get('/api/events', authMiddleware, (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+
+  const clientId = randomUUID();
+  sessions.set(`web_${clientId}`, res);
+
+  res.write(`event: connected\ndata: ${JSON.stringify({ clientId })}\n\n`);
+
+  req.on('close', () => {
+    sessions.delete(`web_${clientId}`);
+  });
+});
+
+// ============================================================
 // Start Server
 // ============================================================
+
+// Initialize Phase 1 modules
+initWebhookRoutes();
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`\n🚀 AgentOS MCP Server running on port ${PORT}`);
   console.log(`   Health: http://localhost:${PORT}/health`);
   console.log(`   MCP:    http://localhost:${PORT}/mcp`);
+  console.log(`   API:    http://localhost:${PORT}/api/*`);
   console.log(`   Data:   ${DATA_DIR}`);
-  console.log(`   Tools:  ${TOOLS.length} available\n`);
+  console.log(`   Tools:  ${TOOLS.length} MCP tools available\n`);
+
+  // Start scheduler after server is up
+  try {
+    initScheduler();
+  } catch (e) {
+    console.error('[Scheduler] Init failed:', e.message);
+  }
 });
